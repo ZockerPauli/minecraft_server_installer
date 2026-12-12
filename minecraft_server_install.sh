@@ -17,53 +17,61 @@ if [[ $EUID -ne 0 ]]; then
     exit 1
 fi
 
+# Anything newer than this file was created by this script (used by fix_ownership).
+start_marker=$(mktemp)
+trap 'rm -f "$start_marker"' EXIT
+
 if ! command -v wget >/dev/null;then
     echo "Detected that wget is not installed.."
     sleep 1s
     if [[ "$distro" == "arch" ]]; then
-        pacman -S wget --noconfirm
+        pacman -Sy wget --noconfirm
         clear
     elif [[ "$distro" == "ubuntu" || "$distro" == "debian" ]]; then
-        apt-get install wget -y
+        apt-get update && apt-get install wget -y
         clear
     fi
 fi
 
-update_system() {
+install_java() {
+    echo "Installing Java..."
     if [[ "$distro" == "arch" ]]; then
-        pacman -Syu --noconfirm > /dev/null 2>&1
-        pacman -S jre-openjdk-headless --noconfirm > /dev/null 2>&1
+        # Arch does not support partial upgrades, so -Syu is required here.
+        pacman -Syu --needed jre-openjdk-headless --noconfirm > /dev/null 2>&1
     elif [[ "$distro" == "ubuntu" || "$distro" == "debian" ]]; then
-        apt-get update > /dev/null 2>&1
-        apt-get upgrade -y > /dev/null 2>&1
-        apt-get install openjdk-jre-headless -y > /dev/null 2>&1
-    fi
+        # shortcut: Java 21 is not in Debian 12 (bookworm); needs Debian 13+ or Ubuntu 22.04+.
+        apt-get update > /dev/null 2>&1 && apt-get install openjdk-21-jre-headless -y > /dev/null 2>&1
+    fi || { echo "Error: Java could not be installed."; exit 1; }
+}
+
+is_yes() {
+    [[ "${1,,}" == y* ]]
 }
 
 question_folder_eula() {
-    echo "Would you like to install the server into a seperate folder? [Yes/No]"
-        read folder_answer
-        if [[ $folder_answer == "Yes" ]]; then
-            mkdir -p "$dir"
-            cd $dir
-        fi
-        echo "Do you agree to the Minecraft-EULA? [Yes/No]"
-        read answer
-        if [[ "$answer"  == "Yes" ]]; then
-            echo "eula=true" >> eula.txt
-        else
-            echo "You need to accept the Minecraft-EULA to host a minecraft server"
-            exit 1
-        fi
+    echo "Would you like to install the server into a separate folder? [Yes/No]"
+    read folder_answer
+    if is_yes "$folder_answer"; then
+        mkdir -p "$dir"
+        cd "$dir" || exit 1
+    fi
+    echo "Do you agree to the Minecraft-EULA? [Yes/No]"
+    read answer
+    if is_yes "$answer"; then
+        echo "eula=true" > eula.txt
+    else
+        echo "You need to accept the Minecraft-EULA to host a minecraft server"
+        exit 1
+    fi
 }
 
-install_spigot() {    
+install_spigot() {
     if wget -q --spider "$url_spigot"; then
-        update_system
         question_folder_eula
+        install_java
         echo "Downloading the Spigot Server..."
         echo "Please wait a moment"
-        wget -q "$url_spigot"
+        wget -q -O "$file_name" "$url_spigot" || { echo "Error: Download failed."; exit 1; }
         echo "Now Installing the Spigot Server..."
         sleep 1s
         install_server "$file_name"
@@ -75,36 +83,46 @@ install_spigot() {
 
 install_forge() {
     if wget -q --spider "$url_forge"; then
-        update_system
         question_folder_eula
-        echo "Download the Forge Server..."
+        install_java
+        echo "Downloading the Forge Server..."
         echo "Please wait a moment"
-        wget -q "$url_forge"
-        echo "Now Install the Forge Server..."
+        wget -q -O "$file_name" "$url_forge" || { echo "Error: Download failed."; exit 1; }
+        echo "Now Installing the Forge Server..."
         sleep 1
         install_server "$file_name"
     else
-        echo "Error: Version $1 does not seem to be available for a spigot server."
+        echo "Error: Version $1 does not seem to be available for a forge server."
         exit 1
     fi
 }
 
 install_server() {
-
-    java -jar $1 --initSettings
+    java -jar "$1" --initSettings
     generate_start_file
+    fix_ownership
     echo "The Server was installed successfully"
     echo "Please use the command ./start.sh to start the server in the future"
-    exit 1
+    exit 0
 }
 
 generate_start_file() {
-    echo "#!/bin/bash" >> start.sh
-    echo "max_ram="6G"" >> start.sh
-    echo "min_ram="2G"" >> start.sh
-    echo "java -Xmx\$max_ram -Xms\$min_ram -jar $file_name --nogui" >> start.sh
+    cat > start.sh <<EOF
+#!/bin/bash
+max_ram="6G"
+min_ram="2G"
+java -Xmx\$max_ram -Xms\$min_ram -jar $file_name --nogui
+EOF
     chmod +x start.sh
-    chown -R $SUDO_USER "../"
+}
+
+# Give the sudo user only what this script created, never the rest of the folder.
+fix_ownership() {
+    [[ -n "$SUDO_USER" ]] || return
+    find . -mindepth 1 -maxdepth 1 -newer "$start_marker" -exec chown -R "$SUDO_USER": {} +
+    if is_yes "$folder_answer"; then
+        chown "$SUDO_USER": .
+    fi
 }
 
 case "$1" in
@@ -115,14 +133,14 @@ case "$1" in
         printf "  %-15s %s\n" "-help" "Shows this menu"
         printf "  %-15s %s\n" "-spigot" "Install a Spigot Server"
         printf "  %-15s %s\n" "-forge" "Install a Forge Server"
-        exit 1
+        exit 0
         ;;
     -spigot)
         if [[ -z "$2" ]]; then
             echo "You need to specify your preferred version of minecraft"
             exit 1
         fi
-        install_spigot $2        
+        install_spigot "$2"
         ;;
     -forge)
         echo "You selected Forge."
@@ -135,5 +153,3 @@ case "$1" in
         exit 1
         ;;
 esac
-
-
