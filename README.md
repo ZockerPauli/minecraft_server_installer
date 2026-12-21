@@ -20,6 +20,7 @@ The script asks a few questions (each with a default, just press Enter), install
 - [Mods and plugins](#mods-and-plugins)
 - [Modpacks](#modpacks)
 - [Updating](#updating)
+- [Worlds](#worlds)
 - [Backups](#backups)
 - [When the server crashes](#when-the-server-crashes)
 - [Java versions](#java-versions)
@@ -31,7 +32,7 @@ The script asks a few questions (each with a default, just press Enter), install
 - **Modpacks** from Modrinth (search or link) or as a file or download link, including CurseForge server packs
 - **Mods and plugins** from [Modrinth](https://modrinth.com), picked in a search browser right in the terminal or loaded from a list file; mods they need are added automatically
 - **Brings its own Java**, matching the Minecraft version, without touching your system
-- **Tools in every server folder**: start, update (server, mods and modpacks), back up, manage mods, explain crashes
+- **Tools in every server folder**: start, update (server, mods and modpacks), back up, switch or restore worlds, manage mods, explain crashes
 - **Crash diagnosis**: after a crash you see the likely reason, the suspected mods and what to try
 - **Optimized start**: [Aikar's flags](https://mcflags.emc.gs), auto-restart after crashes, protection against crash loops
 - **Shows how to connect** from this PC, your network and the internet, and offers to open the firewall port
@@ -113,6 +114,7 @@ Each server lives in its own folder (e.g. `fabric-1.21.4/`) with everything it n
 | `start.sh`                | Starts the server. Works from any folder                                |
 | `update.sh`               | Updates the server, its mods or its modpack ([Updating](#updating))     |
 | `backup.sh`               | Backs up the world ([Backups](#backups))                                |
+| `worlds.sh`               | Switches, restores or creates worlds ([Worlds](#worlds))                 |
 | `diagnose.sh`             | Explains the last crash ([When the server crashes](#when-the-server-crashes)) |
 | `mods.sh`                 | Adds or removes mods/plugins (not for Vanilla)                          |
 | `mods.txt` / `plugins.txt`| The list of installed mods, editable and reusable ([List files](#list-files)) |
@@ -127,7 +129,7 @@ At the end of the install you get a summary, how to connect, and the offer to st
 │ Folder         /home/you/fabric-1.21.4                               │
 │ Java           21  ·  RAM 4G  ·  Auto-restart on                     │
 │ Mods           5 (list in mods.txt)                                  │
-│ Tools          start.sh  update.sh  backup.sh  diagnose.sh  mods.sh  │
+│ Tools          start.sh  update.sh  backup.sh  worlds.sh  diagnose.sh  mods.sh │
 ╰──────────────────────────────────────────────────────────────────────╯
 
 ╭─ How to connect ─────────────────────────────────────────────────────╮
@@ -260,6 +262,8 @@ The installer looks at what the pack contains:
 
 In every case the server gets the installer's tools, Java and auto-restart. The pack's Java settings and the server settings its start script would write (e.g. `allow-flight=true`, `max-tick-time`, the skyblock world type) are kept. The pack's own scripts stay in the folder; one called `start.sh` is renamed to `pack-start.sh`.
 
+**Maps that come with the pack.** Some packs ship custom maps, often in `saves/` where only the game finds them; a server only loads its `world` folder. The installer finds every world the pack ships (any folder with a `level.dat`), shows each with its in-game name, and lets you choose one of them or a new world. A new world uses the pack's world type if it sets one (e.g. *Skyblock* from `skyblockbuilder:skyblock`), and the Setup screen shows that type. The chosen map is copied to `world/` and is yours from then on: pack updates never touch it. All of the pack's maps are also kept unchanged in `pack-maps/`, so you can start another world from one later with [`worlds.sh`](#worlds).
+
 Players need the same pack version in their launcher (Modrinth App, Prism Launcher, CurseForge app). Extra mods on top of the pack can be added with `./mods.sh`.
 
 ## Updating
@@ -275,6 +279,30 @@ Players need the same pack version in their launcher (Modrinth App, Prism Launch
 
 `update.sh` also refreshes the server's tools. For servers made with an old version of the installer that have no `update.sh`, run the installer inside the server folder: it offers to add one.
 
+## Worlds
+
+```bash
+./worlds.sh
+```
+
+Manages the server's worlds while the server is stopped. It lists:
+
+- **Worlds**: every world folder in the server folder, with its size and when it was last played. The one the server plays is marked.
+- **Maps from the modpack**: the maps the pack came with (`pack-maps/`).
+- **Backups**: everything in `backups/`, with date, version and size.
+
+Pick a number to act on an entry, or a letter:
+
+| Choice              | What happens                                                                                                          |
+|---------------------|-----------------------------------------------------------------------------------------------------------------------|
+| A world             | Play it, or delete it                                                                                                 |
+| A pack map          | Start a new world from a fresh copy of it (asks for a name)                                                           |
+| A backup            | Restore it in place of the current world, or as a separate world (asks for a name); or delete it                      |
+| `n`                 | Create a new world: offers a backup of the current one, asks for a name (Enter: `world-2`, ...) and a seed. The server generates it on its next start, with the pack's world type if it sets one |
+| `b`                 | Back up the current world now                                                                                         |
+
+Switching only changes `level-name` in `server.properties`; the other worlds stay as folders, so you can switch back any time. Before the current world is replaced, a backup is offered.
+
 ## Backups
 
 ```bash
@@ -283,7 +311,7 @@ Players need the same pack version in their launcher (Modrinth App, Prism Launch
 
 Packs the world (with Nether and End) into `backups/`, named with date and version, e.g. `2026-12-12_21-44-33_fabric-1.21.4.tar.gz`. The newest 3 are kept; change `keep=3` at the top of `backup.sh` for more. If the server is running, it warns you, because a backup while saving can be incomplete.
 
-To restore: stop the server, delete the world folders and run `tar -xzf backups/<file>` in the server folder.
+To restore one, use [`worlds.sh`](#worlds). By hand: stop the server, delete the world folders and run `tar -xzf backups/<file>` in the server folder.
 
 ## When the server crashes
 

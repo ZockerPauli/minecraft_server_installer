@@ -226,6 +226,7 @@ show_screen() {
     case $mode in
         update) steps=(Version Update Done) ;;
         mods) steps=("$content_title" Done) ;;
+        worlds) steps=(Worlds) ;;
         *)
             if [[ "$type" == modpack || -n "$pack_kind" ]]; then
                 steps=(Server Modpack Setup)
@@ -247,9 +248,10 @@ show_screen() {
     case $mode in
         update) subtitle="Updating ${bold}$name ${old_version:+$old_version → }${version:-…}${reset}" ;;
         mods) subtitle="$content_title for ${bold}$name $version${reset} ${dim}in $(fit "$PWD" 30)${reset}" ;;
+        worlds) subtitle="Worlds of ${bold}${pack_title:-${name:-the server}}${pack_title:+ $pack_version_name}${reset} ${dim}in $(fit "$PWD" 40)${reset}" ;;
         *) subtitle=${type:+${bold}$name ${version:-}${reset}} ;;
     esac
-    [[ -n "$pack_kind" ]] && subtitle="${mode:+Updating }${bold}$pack_title${pack_version_name:+ $pack_version_name}${reset} ${dim}· $name $version${reset}"
+    [[ -n "$pack_kind" && "$mode" != mods && "$mode" != worlds ]] && subtitle="${mode:+Updating }${bold}$pack_title${pack_version_name:+ $pack_version_name}${reset} ${dim}· $name $version${reset}"
     [[ "$type" == modpack && -z "$pack_kind" ]] && subtitle="${bold}Modpack${reset} ${dim}from Modrinth, a file or a download link${reset}"
     clear_screen
     box "Minecraft Server Installer" "${subtitle:-${dim}Vanilla · Spigot · Forge · NeoForge · Fabric${reset}}" "$crumbs"
@@ -277,8 +279,8 @@ Options:
   --list <type>          Show all versions of a server type (vanilla, spigot, forge, neoforge, fabric)
   -h, --help             Show this help menu
 
-In every server folder: ./start.sh, ./update.sh, ./backup.sh, ./diagnose.sh (explains crashes)
-and ./mods.sh (mods/plugins).
+In every server folder: ./start.sh, ./update.sh, ./backup.sh, ./worlds.sh (switch, restore or
+create worlds), ./diagnose.sh (explains crashes) and ./mods.sh (mods/plugins).
 
 Examples:
   ./$(basename "$0")
@@ -321,6 +323,18 @@ case "$(basename "$0")" in
             exit 0
         fi
         mode=diagnose
+        ;;
+    worlds.sh)
+        if [[ "$1" == -h || "$1" == --help ]]; then
+            echo "Usage: ./worlds.sh"
+            echo
+            echo "Shows the worlds of the server in this folder: the world folders, the maps that came with"
+            echo "the modpack and the backups. Switch to another world, restore a backup (in place of the"
+            echo "current world or as a separate one), or create a new world."
+            exit 0
+        fi
+        [[ -z "$1" ]] || error "worlds.sh has no options, just run ./worlds.sh"
+        mode=worlds
         ;;
     mods.sh)
         if [[ "$1" == -h || "$1" == --help ]]; then
@@ -694,6 +708,14 @@ ask_questions() {
     admins=()
     if confirm "Add admins? ${dim}(players who may use all commands)${reset}" n; then
         ask_admins
+    fi
+
+    # A new server from a pack with its own maps or world type: what world to start with.
+    chosen_map=
+    if [[ -n "$pack_kind" ]] && (( ${#pack_maps[@]} )) || [[ -n "$pack_level_type" ]]; then
+        echo
+        choose_map
+        echo
     fi
 
     settings=()
@@ -1860,6 +1882,79 @@ pack_scan_loader() {
     version=$mc
 }
 
+# The folders of the unpacked pack whose files go into the server folder.
+pack_sources() {
+    case $pack_kind in
+        mrpack) echo "$pack_root/overrides"$'\n'"$pack_root/server-overrides" ;;
+        cfclient) echo "$pack_root/overrides" ;;
+        *) echo "$pack_root" ;;
+    esac
+}
+
+# map_name <folder>: the name of a world as the game shows it (LevelName in level.dat), or the folder name.
+map_name() {
+    local hex len name= tag=0800094c6576656c4e616d65
+    # NBT: string tag (08), name length 9, "LevelName", then 2 bytes length and the text.
+    hex=$(gzip -dc "$1/level.dat" 2>/dev/null | head -c 65536 | od -An -v -tx1 | tr -d ' \n')
+    if [[ "$hex" == *$tag* ]]; then
+        hex=${hex#*"$tag"}
+        len=$(( 16#${hex:0:4} ))
+        if (( len > 0 && len < 100 && ${#hex} >= 4 + 2 * len )); then
+            name=$(printf '%b' "$(sed 's/../\\x&/g' <<< "${hex:4:2*len}")")
+        fi
+    fi
+    name=$(tr -d '\000-\037' <<< "$name")
+    echo "${name:-${1##*/}}"
+}
+
+# Finds the worlds a pack ships (any folder with a level.dat, e.g. saves/<map>/ or world/), and the world
+# type the pack wants for new worlds (level-type, e.g. skyblockbuilder:skyblock). Sets pack_maps and pack_level_type.
+pack_find_maps() {
+    local src props
+    pack_maps=() pack_level_type=
+    while IFS= read -r src; do
+        [[ -d "$src" ]] || continue
+        while IFS= read -r props; do
+            pack_maps+=("${props%/level.dat}")
+        done < <(find "$src" -mindepth 2 -maxdepth 3 -name level.dat -type f | sort)
+        [[ -f "$src/server.properties" ]] && props=$(sed -n 's/^level-type=//p' "$src/server.properties" | tr -d '\r')
+        [[ -n "$props" && -z "$pack_level_type" ]] && pack_level_type=$props
+    done < <(pack_sources; [[ "$pack_kind" == mrpack ]] && echo "$pack_root/client-overrides")
+    # The start script's setting wins, it is what the pack's own setup would use.
+    props=$(printf '%s\n' "${pack_properties[@]}" | sed -n 's/^level-type=//p' | tail -1)
+    [[ -n "$props" ]] && pack_level_type=$props
+    [[ "${pack_level_type,,}" =~ ^(|default|normal|minecraft:normal)$ ]] && pack_level_type=
+    return 0
+}
+
+# Describes a level-type for people, e.g. skyblockbuilder:skyblock -> "Skyblock (skyblockbuilder:skyblock)".
+level_type_text() {
+    local short=${1##*:}
+    short=${short//[_-]/ }
+    echo "${bold}${short^}${reset} ${dim}($1)${reset}"
+}
+
+# Lets you pick one of the pack's maps or a new world. Sets chosen_map (empty: a new world).
+choose_map() {
+    local options=() map default=1 choice new_text="A new world ${dim}(generated by the server)${reset}"
+    chosen_map=
+    [[ -n "$pack_level_type" ]] && new_text="A new $(level_type_text "$pack_level_type") world ${dim}(generated by the server, as the pack sets it up)${reset}"
+    if (( ${#pack_maps[@]} == 0 )); then
+        [[ -n "$pack_level_type" ]] && echo "  ${accent}●${reset} World type from the pack: $(level_type_text "$pack_level_type")"
+        return
+    fi
+    for map in "${pack_maps[@]}"; do
+        options+=("$(map_name "$map") ${dim}(${map#"$pack_root"/}, $(du -sh "$map" 2>/dev/null | cut -f1))${reset}")
+    done
+    options+=("$new_text")
+    # A pack that sets a world type wants new worlds made with it; otherwise its map is what it ships for.
+    [[ -n "$pack_level_type" ]] && default=${#options[@]}
+    echo "  ${dim}The pack comes with $( (( ${#pack_maps[@]} == 1 )) && echo "a map" || echo "${#pack_maps[@]} maps"). The server only loads the world folder, so pick what it should use.${reset}"
+    choice=$(choose "Which world should the server use?" "$default" "${options[@]}")
+    (( choice <= ${#pack_maps[@]} )) && chosen_map=${pack_maps[choice - 1]}
+    return 0
+}
+
 # choose_modpack [source]: picks the pack (and its version), downloads it and decides how to set it up.
 choose_modpack() {
     local f
@@ -1932,6 +2027,7 @@ choose_modpack() {
         cfclient) echo "  ${yellow}!${reset} ${bold}$pack_title${pack_version_name:+ $pack_version_name}${reset} ${dim}· $name $version · player pack, mods to download yourself${reset}" ;;
     esac
     (( ${#pack_properties[@]} )) && echo "  ${dim}Server settings from the pack: ${pack_properties[*]}${reset}"
+    pack_find_maps
     [[ -n "$pack_own_gc" ]] && note "The pack brings its own Java memory settings, so Aikar's flags are turned off for it."
     echo
 }
@@ -1940,7 +2036,7 @@ choose_modpack() {
 # Files you made yourself (e.g. server.properties, the world) are never overwritten.
 install_pack() {
     local -a src
-    local dir_src rel dest list=$pack_tmp/files failed=$pack_tmp/failed path url sha running=0 done_count=0 total
+    local dir_src rel dest map level list=$pack_tmp/files failed=$pack_tmp/failed path url sha running=0 done_count=0 total
     local -A old=()
     if [[ -f .pack-files ]]; then
         while IFS= read -r rel; do
@@ -1992,13 +2088,10 @@ install_pack() {
             sed 's/^/      /' "$failed"
             confirm "Continue without them?" n || exit 1
         fi
-        src=("$pack_root/overrides" "$pack_root/server-overrides")
     elif [[ "$pack_kind" == cfclient ]]; then
-        src=("$pack_root/overrides")
         write_cf_mod_list
-    else
-        src=("$pack_root")
     fi
+    mapfile -t src < <(pack_sources)
 
     step "Copying the files of $pack_title..."
     for dir_src in "${src[@]}"; do
@@ -2006,6 +2099,10 @@ install_pack() {
         while IFS= read -r rel; do
             rel=${rel#./}
             dest=$rel
+            # The pack's maps (saves/<map>/, world/) are copied below, and only the chosen one.
+            for map in "${pack_maps[@]}"; do
+                [[ "$dir_src/$rel" == "$map"/* ]] && continue 2
+            done
             # The pack's own scripts must not replace this installer's tools.
             case $dest in
                 start.sh|update.sh|backup.sh|mods.sh) dest="pack-$dest" ;;
@@ -2022,6 +2119,31 @@ install_pack() {
     [[ "$pack_script" == start.sh ]] && pack_script=pack-start.sh
     [[ -n "$pack_script" ]] && chmod +x "$pack_script" 2>/dev/null
     sort -u "$list" > .pack-files
+    # All the pack's maps are kept unchanged in pack-maps/, so worlds.sh can start a world from them later.
+    # They belong to the pack: an update replaces them with the new pack's maps.
+    for map in "${pack_maps[@]}"; do
+        rel=pack-maps/${map##*/}
+        [[ -e "$rel" && -z "${old[$rel/level.dat]}" ]] && continue # not from the pack
+        rm -rf -- "$rel"
+        mkdir -p pack-maps
+        cp -r "$map" "$rel" && rm -f "$rel/session.lock"
+        (cd "$rel" && find . -type f) | sed "s|^\./|$rel/|" >> .pack-files
+    done
+    sort -u -o .pack-files .pack-files
+    # The chosen map becomes the server's world. It is yours from now on: updates never touch it.
+    if [[ -n "$chosen_map" ]]; then
+        level=$(sed -n 's/^level-name=//p' server.properties 2>/dev/null | tr -d '\r')
+        [[ -n "$level" ]] || level=$(printf '%s\n' "${pack_properties[@]}" "${settings[@]}" | sed -n 's/^level-name=//p' | tail -1)
+        level=${level:-world}
+        if [[ -e "$level" ]]; then
+            note "There is already a world in $level/, so the map $(map_name "$chosen_map") was not copied."
+        else
+            step "Setting up the map $(map_name "$chosen_map") as the world..."
+            cp -r "$chosen_map" "$level" || error "The map could not be copied."
+            # Data of the single-player session, useless on a server.
+            rm -f "$level/session.lock"
+        fi
+    fi
 }
 
 # CurseForge player packs only name their mods by number; modlist.html has names and links.
@@ -2035,6 +2157,275 @@ write_cf_mod_list() {
             jq -r '.files[] | "project \(.projectID), file \(.fileID)"' "$pack_root/manifest.json"
         fi
     } > mods-to-download.txt
+}
+
+# ---------------------------------------------------------------- worlds (worlds.sh)
+
+# The server plays the world named by level-name in server.properties. Every world is a folder here
+# (Spigot adds <name>_nether and <name>_the_end), so switching worlds only changes level-name.
+
+# The world the server plays.
+active_world() {
+    local level
+    level=$(sed -n 's/^level-name=//p' server.properties 2>/dev/null | tr -d '\r')
+    echo "${level:-world}"
+}
+
+# world_parts <name>: the world's folders that exist (with Spigot's nether and end).
+world_parts() {
+    local d
+    for d in "$1" "$1_nether" "$1_the_end"; do
+        [[ -d "$d" ]] && echo "$d"
+    done
+    return 0
+}
+
+# world_info <name>: size and when it was last played, e.g. "12M, played 2026-12-20".
+world_info() {
+    local size
+    size=$(world_parts "$1" | tr '\n' '\0' | xargs -0 -r du -sch 2>/dev/null | tail -1 | cut -f1)
+    if [[ -f "$1/level.dat" ]]; then
+        echo "${size:-0}, played $(date -r "$1/level.dat" +%Y-%m-%d)"
+    else
+        echo "${size:-0}"
+    fi
+}
+
+# backup_info <file>: e.g. backups/2026-12-21_10-00-00_fabric-1.21.4.tar.gz -> "2026-12-21 10:00 · Fabric 1.21.4 · 30M"
+backup_info() {
+    local base=${1##*/} when what=
+    base=${base%.tar.gz}
+    when="${base:0:10} ${base:11:2}:${base:14:2}"
+    if [[ "${base:20}" =~ ^([a-z]+)-(.+)$ ]]; then
+        what=" · $(pretty "${BASH_REMATCH[1]}") ${BASH_REMATCH[2]}"
+    fi
+    echo "$when$what · $(du -h "$1" | cut -f1)"
+}
+
+# ask_world_name <default>: asks for the name of a new world folder that does not exist yet.
+ask_world_name() {
+    local reply
+    while true; do
+        reply=$(ask_valid "Name of the world ${dim}(its folder name)${reset}" "$1" '^[A-Za-z0-9][A-Za-z0-9._ -]*$' \
+            "Please use letters, numbers, spaces, dots, - and _")
+        if [[ -e "$reply" ]]; then
+            echo "    ${yellow}There is already a folder called $reply.${reset}" >&2
+        else
+            echo "$reply"
+            return
+        fi
+    done
+}
+
+# free_name <name>: the name, or name-2, name-3, ... if a folder with that name exists.
+free_name() {
+    local i=2 name=$1
+    while [[ -e "$name" ]]; do
+        name="$1-$(( i++ ))"
+    done
+    echo "$name"
+}
+
+# Offers a backup of the current world, e.g. before it is replaced. Returns 1 if you want to stop.
+offer_backup() {
+    [[ -d "$(active_world)" ]] || return 0
+    confirm "Back up the current world ($(active_world)) first?" y || return 0
+    ./backup.sh || confirm "The backup did not work. Continue anyway?" n
+}
+
+use_world() {
+    set_property "level-name=$1"
+    world_message="${green}✔${reset} The server now plays ${bold}$1${reset}."
+}
+
+# Creates a new world: the server generates it on its next start.
+new_world() {
+    local level seed type_text=
+    offer_backup || return
+    level=$(ask_world_name "$(free_name world)")
+    seed=$(ask "World seed" "random")
+    [[ "$seed" == random ]] && seed=
+    set_property "level-seed=$seed"
+    use_world "$level"
+    type_text=$(sed -n 's/^level-type=//p' server.properties | tr -d '\r')
+    [[ "${type_text,,}" =~ ^(|default|normal|minecraft:normal)$ ]] && type_text= || type_text=" as a $(level_type_text "$type_text") world"
+    world_message+=" The server creates it$type_text on its next start. The old world is kept as a folder."
+}
+
+# extract_backup <file> <name>: unpacks a backup as the world <name> (its nether and end folders too).
+extract_backup() {
+    local tmp base d
+    tmp=$(mktemp -d ./.restore.XXXXXX) || return 1
+    if ! tar -xzf "$1" -C "$tmp"; then
+        rm -rf -- "$tmp"
+        note "The backup could not be unpacked."
+        return 1
+    fi
+    # The main world is the folder whose name the others start with (world, world_nether, world_the_end).
+    base=$(cd "$tmp" && find . -mindepth 2 -maxdepth 2 -name level.dat | sed 's|^\./||; s|/level.dat$||' | awk '{ print length, $0 }' | sort -n | head -1 | cut -d' ' -f2-)
+    if [[ -z "$base" ]]; then
+        rm -rf -- "$tmp"
+        note "There is no world in this backup."
+        return 1
+    fi
+    for d in "$tmp/$base" "$tmp/${base}_nether" "$tmp/${base}_the_end"; do
+        [[ -d "$d" ]] && mv "$d" "$2${d#"$tmp/$base"}"
+    done
+    rm -rf -- "$tmp"
+}
+
+# Restores a backup: in place of the current world, or as a separate world.
+restore_backup() {
+    local file=$1 level current
+    current=$(active_world)
+    case $(choose "Restore this backup how?" 1 \
+        "In place of the current world ${dim}($current is replaced)${reset}" \
+        "As a separate world ${dim}($current is kept)${reset}" \
+        "Back") in
+        1)
+            offer_backup || return
+            confirm "Delete the current world $current and restore the backup?" n || return
+            rm -rf -- "$current" "${current}_nether" "${current}_the_end"
+            extract_backup "$file" "$current" || return
+            world_message="${green}✔${reset} Restored the backup into ${bold}$current${reset}."
+            ;;
+        2)
+            level=$(ask_world_name "$(free_name "restored-${file:8:10}")")
+            extract_backup "$file" "$level" || return
+            world_message="${green}✔${reset} Restored the backup as ${bold}$level${reset}."
+            if confirm "Play $level now?" y; then
+                use_world "$level"
+                world_message="${green}✔${reset} Restored the backup as ${bold}$level${reset}, the server now plays it."
+            fi
+            ;;
+    esac
+}
+
+# Starts a new world from a map of the modpack (pack-maps/ stays unchanged for the next time).
+use_pack_map() {
+    local map=$1 level
+    offer_backup || return
+    level=$(ask_world_name "$(free_name "$(folder_name "$(map_name "$map")")")")
+    cp -r "$map" "$level" || { note "The map could not be copied."; return; }
+    use_world "$level"
+    world_message+=" ${dim}(a fresh copy of the map $(map_name "$map"))${reset}"
+}
+
+# worlds.sh: lists the worlds, the pack's maps and the backups, and lets you switch, restore or create one.
+manage_worlds() {
+    local current d level kinds=() paths=() texts=() choice i
+    cd "$(dirname "$0")" || exit 1
+    [[ -f start.sh ]] || error "There is no server in $PWD (start.sh is missing)."
+    read_server_info
+    version=$old_version
+    name=${type:+$(pretty "$type")}
+    world_message=
+    while true; do
+        show_screen Worlds
+        server_running && error "The server is running. Please stop it first (type \"stop\" in its console)."
+        current=$(active_world)
+        kinds=() paths=() texts=()
+
+        section "Worlds"
+        i=0
+        [[ -f "$current/level.dat" ]] || {
+            kinds+=(none) paths+=("$current")
+            texts+=("$current  ${green}(playing)${reset} ${dim}· not created yet, the server makes it on its next start${reset}")
+        }
+        for d in */; do
+            d=${d%/}
+            [[ -f "$d/level.dat" ]] || continue
+            [[ "$d" =~ ^(.+)_(nether|the_end)$ && -d "${BASH_REMATCH[1]}" ]] && continue
+            kinds+=(world) paths+=("$d")
+            if [[ "$d" == "$current" ]]; then
+                texts+=("$d  ${green}(playing)${reset} ${dim}· $(world_info "$d")${reset}")
+            else
+                texts+=("$d ${dim}· $(world_info "$d")${reset}")
+            fi
+        done
+        for (( ; i < ${#texts[@]}; i++ )); do
+            printf '    %s%2d%s  %s\n' "$accent" $(( i + 1 )) "$reset" "${texts[i]}"
+        done
+
+        if compgen -G 'pack-maps/*/level.dat' > /dev/null; then
+            echo
+            section "Maps from the modpack"
+            for d in pack-maps/*/; do
+                d=${d%/}
+                [[ -f "$d/level.dat" ]] || continue
+                kinds+=(map) paths+=("$d")
+                texts+=("$(map_name "$d") ${dim}· $(du -sh "$d" | cut -f1)${reset}")
+            done
+            for (( ; i < ${#texts[@]}; i++ )); do
+                printf '    %s%2d%s  %s\n' "$accent" $(( i + 1 )) "$reset" "${texts[i]}"
+            done
+        fi
+
+        echo
+        section "Backups"
+        for d in $(ls -1 backups/*.tar.gz 2>/dev/null | sort -r); do
+            kinds+=(backup) paths+=("$d")
+            texts+=("$(backup_info "$d")")
+        done
+        if (( i == ${#texts[@]} )); then
+            echo "    ${dim}none yet (./backup.sh makes one)${reset}"
+        fi
+        for (( ; i < ${#texts[@]}; i++ )); do
+            printf '    %s%2d%s  %s\n' "$accent" $(( i + 1 )) "$reset" "${texts[i]}"
+        done
+
+        echo
+        printf '    %s%2s%s  %s\n' "$accent" n "$reset" "Create a new world" "$accent" b "$reset" "Back up the current world" "$accent" q "$reset" "Quit"
+        echo
+        [[ -n "$world_message" ]] && echo "  $world_message" && echo
+        world_message=
+        read -rp "  ${accent}?${reset} ${bold}Choose a number or letter${reset} ${dim}[q]${reset} " choice
+        echo
+        case ${choice,,} in
+            ''|q) exit 0 ;;
+            n) new_world; continue ;;
+            b)
+                ./backup.sh && world_message="${green}✔${reset} Backed up."
+                read -rp "  ${dim}Press Enter to go on${reset} "
+                continue
+                ;;
+        esac
+        if [[ ! "$choice" =~ ^[0-9]+$ ]] || (( choice < 1 || choice > ${#texts[@]} )); then
+            world_message="${yellow}Please enter one of the numbers or letters.${reset}"
+            continue
+        fi
+        d=${paths[choice - 1]}
+        case ${kinds[choice - 1]} in
+            none) world_message="The server plays $d already; it is created on the next start." ;;
+            world)
+                if [[ "$d" == "$current" ]]; then
+                    world_message="The server plays $d already."
+                    continue
+                fi
+                case $(choose "$d" 1 "Play this world" "Delete it" "Back") in
+                    1) use_world "$d" ;;
+                    2)
+                        if confirm "Delete $d for good? ${dim}($(world_parts "$d" | tr '\n' ' '))${reset}" n; then
+                            mapfile -t level < <(world_parts "$d")
+                            rm -rf -- "${level[@]}"
+                            world_message="Deleted $d."
+                        fi
+                        ;;
+                esac
+                ;;
+            map)
+                case $(choose "$(map_name "$d")" 1 "Start a new world from this map" "Back") in
+                    1) use_pack_map "$d" ;;
+                esac
+                ;;
+            backup)
+                case $(choose "Backup $(backup_info "$d")" 1 "Restore it" "Delete it" "Back") in
+                    1) restore_backup "$d" ;;
+                    2) confirm "Delete this backup for good?" n && rm -f -- "$d" && world_message="Deleted $d." ;;
+                esac
+                ;;
+        esac
+    done
 }
 
 # ---------------------------------------------------------------- crash diagnosis
@@ -2568,10 +2959,10 @@ EOF
     chmod +x backup.sh
 }
 
-# Copies this script into the server folder as update.sh, and as mods.sh for servers with mods or plugins.
+# Copies this script into the server folder as update.sh, worlds.sh and diagnose.sh, and as mods.sh for servers with mods or plugins.
 # A copy is never written onto itself while it runs.
 copy_tools() {
-    local tool tools=(update.sh diagnose.sh)
+    local tool tools=(update.sh diagnose.sh worlds.sh)
     [[ "$type" != vanilla ]] && tools+=(mods.sh)
     for tool in "${tools[@]}"; do
         if [[ ! "$script_path" -ef "$tool" ]]; then
@@ -2652,7 +3043,7 @@ show_connect_info() {
 
 # $1: what goes after the RAM flags on the java command line in start.sh
 finish_install() {
-    local setting width lines=() tools="start.sh  update.sh  backup.sh  diagnose.sh" i
+    local setting width lines=() tools="start.sh  update.sh  backup.sh  worlds.sh  diagnose.sh" i
     show_screen Done
     for (( i = ${install_notes_from:-0}; i < ${#notes[@]}; i++ )); do
         echo "  ${yellow}!${reset} ${notes[i]}"
@@ -2694,6 +3085,11 @@ finish_install() {
             lines+=("Runs on        $name $version${pinned_build:+ ${dim}($pinned_build)${reset}}")
         fi
         lines+=("Pack mods      $(grep -c "^$content/.*\.jar$" .pack-files 2>/dev/null)")
+        if [[ -n "$chosen_map" ]]; then
+            lines+=("World          map $(map_name "$chosen_map") ${dim}(from the pack)${reset}")
+        elif [[ -n "$pack_level_type" && "$mode" != update ]]; then
+            lines+=("World          new $(level_type_text "$pack_level_type")")
+        fi
     fi
     lines+=("Java           ${java_dir#java-}  ${dim}·${reset}  RAM $ram  ${dim}·${reset}  Auto-restart $([[ $auto_restart == true ]] && echo on || echo off)")
     (( ${#admins[@]} )) && lines+=("Admins         $(fit "${admins[*]#* }" $(( width - 19 )))")
@@ -2733,6 +3129,7 @@ case $mode in
         diagnose "$@"
         exit 0
         ;;
+    worlds) manage_worlds ;;
     sync) sync_folder ;;
     mods)
         manage_content
