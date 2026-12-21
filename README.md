@@ -10,6 +10,8 @@ chmod +x minecraft_server_install.sh
 
 The script asks a few questions (each with a default, just press Enter), installs everything and offers to start the server.
 
+To get new versions later, no need to download it again: run `./minecraft_server_install.sh --self-update` ([more](#updating-the-installer)).
+
 ## Contents
 
 - [Features](#features)
@@ -94,6 +96,7 @@ The header shows where you are. Then you pick the version from a list and answer
 | `--modpack [pack]`     | A modpack: Modrinth link or name, `.mrpack`/`.zip` file or download link. Without a pack: search |
 | `--mods <list file>`   | Mods/plugins from a [list file](#list-files), together with a server type |
 | `--list <type>`        | All versions of `vanilla`, `spigot`, `forge`, `neoforge` or `fabric`      |
+| `--self-update`        | Updates the installer to the newest version from GitHub                    |
 | `-h`, `--help`         | Help                                                                      |
 
 ```bash
@@ -115,6 +118,7 @@ Each server lives in its own folder (e.g. `fabric-1.21.4/`) with everything it n
 | `update.sh`               | Updates the server, its mods or its modpack ([Updating](#updating))     |
 | `backup.sh`               | Backs up the world ([Backups](#backups))                                |
 | `worlds.sh`               | Switches, restores or creates worlds ([Worlds](#worlds))                 |
+| `update-tools.sh`         | Gets the newest version of these tools ([Updating the installer](#updating-the-installer)) |
 | `diagnose.sh`             | Explains the last crash ([When the server crashes](#when-the-server-crashes)) |
 | `mods.sh`                 | Adds or removes mods/plugins (not for Vanilla)                          |
 | `mods.txt` / `plugins.txt`| The list of installed mods, editable and reusable ([List files](#list-files)) |
@@ -278,6 +282,19 @@ Players need the same pack version in their launcher (Modrinth App, Prism Launch
 - The server must be stopped. Going back to an older Minecraft version is possible but warned about, because it can break the world.
 
 `update.sh` also refreshes the server's tools. For servers made with an old version of the installer that have no `update.sh`, run the installer inside the server folder: it offers to add one.
+
+### Updating the installer
+
+New features arrive on GitHub; you don't have to download the script again:
+
+```bash
+./minecraft_server_install.sh --self-update   # the installer itself
+./update-tools.sh                             # the tools in a server folder (update.sh, worlds.sh, mods.sh, ...)
+```
+
+Both download the newest version, check that it arrived whole, and replace the old files. The server, its world and its settings are not touched; `start.sh` and `backup.sh` are rewritten by the next `./update.sh`. Each screen also shows a note in its header when a newer version is out (looked up in a few seconds at the start; nothing is installed without you asking).
+
+For contributors: raise `script_version` at the top of the script with every change pushed to GitHub. Copies only offer a version as an update when it is newer than their own, so a copy you changed locally is never "updated" back without asking.
 
 ## Worlds
 

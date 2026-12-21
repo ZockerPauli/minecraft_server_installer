@@ -1,4 +1,8 @@
 #!/bin/bash
+# The version of this script. Raise it with every change pushed to GitHub, so copies elsewhere see the update
+# (--self-update and update-tools.sh only offer a version as an update when it is newer).
+script_version="2026.12.21"
+url_self="https://raw.githubusercontent.com/ZockerPauli/minecraft_server_installer/main/minecraft_server_install.sh"
 url_vanilla_manifest="https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"
 url_spigot_api="https://getbukkit.org/api/jars/spigot"
 url_spigot_cdn="https://cdn.getbukkit.org/spigot"
@@ -253,8 +257,16 @@ show_screen() {
     esac
     [[ -n "$pack_kind" && "$mode" != mods && "$mode" != worlds ]] && subtitle="${mode:+Updating }${bold}$pack_title${pack_version_name:+ $pack_version_name}${reset} ${dim}· $name $version${reset}"
     [[ "$type" == modpack && -z "$pack_kind" ]] && subtitle="${bold}Modpack${reset} ${dim}from Modrinth, a file or a download link${reset}"
+    local extra=()
+    if [[ -n "$newer_version" ]]; then
+        if [[ -n "$mode" ]]; then
+            extra+=("${yellow}!${reset} Installer $newer_version is out: run ${bold}./update-tools.sh${reset} to get it")
+        else
+            extra+=("${yellow}!${reset} Installer $newer_version is out: run ${bold}./$(basename "$0") --self-update${reset}")
+        fi
+    fi
     clear_screen
-    box "Minecraft Server Installer" "${subtitle:-${dim}Vanilla · Spigot · Forge · NeoForge · Fabric${reset}}" "$crumbs"
+    box "Minecraft Server Installer" "${subtitle:-${dim}Vanilla · Spigot · Forge · NeoForge · Fabric${reset}}" "$crumbs" "${extra[@]}"
     echo
 }
 
@@ -262,7 +274,7 @@ show_help() {
     cat <<EOF
 Usage: $(basename "$0") [option] [version] [--mods <list file>]
 
-Installs a Minecraft server into the current directory (or a new folder).
+Installs a Minecraft server into the current directory (or a new folder). Version $script_version.
 It asks a few questions (EULA, folder, RAM, ...) and brings its own Java.
 No root/sudo needed. Run it without options for a guided setup.
 
@@ -277,10 +289,12 @@ Options:
                          (CurseForge: the server pack file or its download link). Without a pack: search
   --mods <list file>     Pre-select mods/plugins from a list file (Modrinth links, IDs or names)
   --list <type>          Show all versions of a server type (vanilla, spigot, forge, neoforge, fabric)
+  --self-update          Update this installer to the newest version from GitHub
   -h, --help             Show this help menu
 
 In every server folder: ./start.sh, ./update.sh, ./backup.sh, ./worlds.sh (switch, restore or
-create worlds), ./diagnose.sh (explains crashes) and ./mods.sh (mods/plugins).
+create worlds), ./diagnose.sh (explains crashes), ./mods.sh (mods/plugins) and ./update-tools.sh
+(gets the newest version of these tools).
 
 Examples:
   ./$(basename "$0")
@@ -323,6 +337,18 @@ case "$(basename "$0")" in
             exit 0
         fi
         mode=diagnose
+        ;;
+    update-tools.sh)
+        if [[ "$1" == -h || "$1" == --help ]]; then
+            echo "Usage: ./update-tools.sh"
+            echo
+            echo "Gets the newest version of the installer from GitHub and puts it into this server folder as"
+            echo "update.sh, worlds.sh, diagnose.sh, mods.sh and update-tools.sh. The server itself is not changed;"
+            echo "start.sh and backup.sh are rewritten by the next ./update.sh."
+            exit 0
+        fi
+        [[ -z "$1" ]] || error "update-tools.sh has no options, just run ./update-tools.sh"
+        mode=tools
         ;;
     worlds.sh)
         if [[ "$1" == -h || "$1" == --help ]]; then
@@ -384,6 +410,9 @@ fi
         ;;
     "")
         ;; # guided setup
+    --self-update)
+        mode=self
+        ;;
     --list)
         [[ " $server_types " == *" $2 "* ]] || error "Please name a server type: $(basename "$0") --list <vanilla|spigot|forge|neoforge|fabric>"
         ;;
@@ -402,6 +431,91 @@ fi
         error "Unknown argument: $1 ${reset}${dim}(see: $(basename "$0") --help)"
         ;;
 esac
+
+# ---------------------------------------------------------------- updating the installer itself
+
+# version_of <file>: the script_version of a copy of this script.
+version_of() {
+    sed -n 's/^script_version="\([^"]*\)".*/\1/p' "$1" | head -1
+}
+
+# is_newer <a> <b>: true if version a is newer than version b.
+is_newer() {
+    [[ "$1" != "$2" && "$(printf '%s\n' "$1" "$2" | sort -V | tail -1)" == "$1" ]]
+}
+
+# fetch_self <file> [timeout]: downloads the newest installer from GitHub and checks that it arrived whole.
+fetch_self() {
+    wget -q -T "${2:-20}" -t 1 -U "$user_agent" -O "$1" "$url_self" || return 1
+    [[ "$(head -1 "$1")" == '#!/bin/bash' && -n "$(version_of "$1")" ]] && bash -n "$1" 2> /dev/null
+}
+
+# A quick look whether GitHub has a newer installer: sets newer_version, shown in the header of every screen.
+check_self_update() {
+    local tmp
+    tmp=$(mktemp) || return
+    if fetch_self "$tmp" 3 && is_newer "$(version_of "$tmp")" "$script_version"; then
+        newer_version=$(version_of "$tmp")
+    fi
+    rm -f "$tmp"
+    return 0
+}
+
+# install_copy <source> <target>: puts a copy in place of target without writing into the old file, so a copy
+# that is running right now (bash reads its script while it runs) keeps working until it ends.
+install_copy() {
+    cp "$1" "$2.new" && chmod +x "$2.new" && mv -f "$2.new" "$2"
+}
+
+# --self-update: updates this installer. update-tools.sh: updates the tools in its server folder.
+self_update() {
+    local dir new remote tool tools=()
+    if [[ "$mode" == tools ]]; then
+        cd "$(dirname "$0")" || exit 1
+        [[ -f start.sh ]] || error "There is no server in $PWD (start.sh is missing)."
+        read_server_info
+        dir=$PWD
+    else
+        dir=$(dirname "$script_path")
+    fi
+    [[ -w "$dir" ]] || error "You have no permission to change files in $dir."
+    new=$(mktemp "$dir/.installer.XXXXXX") || error "Could not create a file in $dir."
+    step "Downloading the newest installer from GitHub..."
+    if ! fetch_self "$new"; then
+        rm -f "$new"
+        error "The newest installer could not be downloaded, please check your internet connection."
+    fi
+    remote=$(version_of "$new")
+    if cmp -s "$new" "$script_path"; then
+        rm -f "$new"
+        echo "  ${green}✔${reset} This is already the newest version ($script_version)."
+        exit 0
+    fi
+    if ! is_newer "$remote" "$script_version"; then
+        note "This copy (version $script_version) is not older than the one on GitHub ($remote), but it is different, e.g. changed by hand."
+        if ! confirm "Replace it with the one from GitHub anyway?" n; then
+            rm -f "$new"
+            exit 0
+        fi
+    fi
+    if [[ "$mode" == tools ]]; then
+        tools=(update.sh diagnose.sh worlds.sh update-tools.sh)
+        [[ -f mods.sh || ( -n "$type" && "$type" != vanilla ) ]] && tools+=(mods.sh)
+        for tool in "${tools[@]}"; do
+            install_copy "$new" "$tool" || { rm -f "$new"; error "$tool could not be replaced."; }
+        done
+    else
+        install_copy "$new" "$script_path" || { rm -f "$new"; error "The installer could not be replaced."; }
+    fi
+    rm -f "$new"
+    echo "  ${green}✔${reset} Updated from version $script_version to ${bold}$remote${reset}."
+    if [[ "$mode" == tools ]]; then
+        echo "  ${dim}Updated: ${tools[*]}. start.sh and backup.sh are rewritten by the next ./update.sh.${reset}"
+    else
+        echo "  ${dim}The tools in existing server folders update with ./update-tools.sh there.${reset}"
+    fi
+    exit 0
+}
 
 # ---------------------------------------------------------------- tools (wget, jq)
 
@@ -2959,14 +3073,14 @@ EOF
     chmod +x backup.sh
 }
 
-# Copies this script into the server folder as update.sh, worlds.sh and diagnose.sh, and as mods.sh for servers with mods or plugins.
-# A copy is never written onto itself while it runs.
+# Copies this script into the server folder as update.sh, worlds.sh, diagnose.sh and update-tools.sh, and as
+# mods.sh for servers with mods or plugins. A copy is never written onto itself while it runs.
 copy_tools() {
-    local tool tools=(update.sh diagnose.sh worlds.sh)
+    local tool tools=(update.sh diagnose.sh worlds.sh update-tools.sh)
     [[ "$type" != vanilla ]] && tools+=(mods.sh)
     for tool in "${tools[@]}"; do
         if [[ ! "$script_path" -ef "$tool" ]]; then
-            cp "$script_path" "$tool" && chmod +x "$tool"
+            install_copy "$script_path" "$tool"
         fi
     done
 }
@@ -3096,6 +3210,7 @@ finish_install() {
     (( ${#installed_file[@]} )) && lines+=("$(pad "$content_title" 15)${#installed_file[@]} ${dim}(list in $content.txt)${reset}")
     lines+=("Tools          ${bold}$tools${reset}")
     lines+=("${dim}RAM, auto-restart and Java settings are at the top of start.sh${reset}")
+    lines+=("${dim}New versions of these tools: ./update-tools.sh${reset}")
     if [[ -n "$pack_kind" ]]; then
         box "${green}✔${reset}${bold} $pack_title${pack_version_name:+ $pack_version_name} $([[ "$mode" == update ]] && echo updated || echo installed)" "${lines[@]}"
         echo
@@ -3124,7 +3239,11 @@ finish_install() {
 
 # ---------------------------------------------------------------- run
 
+# Interactive runs look for a newer installer first (sync and diagnose run from start.sh: no waiting there).
+[[ "$mode" =~ ^(|update|mods|worlds)$ && -t 0 && "$1" != --list ]] && check_self_update
+
 case $mode in
+    self|tools) self_update ;;
     diagnose)
         diagnose "$@"
         exit 0
